@@ -48,6 +48,12 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const PENDING_ATTEMPTS_KEY = "nulp.pendingAssessmentAttempts";
 const MAX_PENDING_ATTEMPTS = 20; // localStorage is ~5 MB; one attempt is ~20-60 KB
 const SAVE_RETRY_DELAYS_MS = [2000, 5000];
+// A hung request must not leave the end screen on "checking" or hold up the save.
+const SAVE_TIMEOUT_MS = 30000;
+const READ_TIMEOUT_MS = 10000;
+// Attempts a fresh save is still sending; the background sync leaves them alone.
+const attemptsBeingSaved = new Set();
+let syncInFlight = null;
 
 const attemptIdOf = (body) => body?.request?.assessments?.[0]?.attemptId;
 
@@ -84,25 +90,32 @@ const dropPendingAttempt = (attemptId) =>
 // it refused (it answers 200 either way, e.g. "BATCH NOT STARTED OR BATCH CLOSED").
 const sendAttempt = async (body) => {
   const url = `${urlConfig.URLS.CONTENT_PREFIX}${urlConfig.URLS.COURSE.USER_CONTENT_STATE_UPDATE}`;
-  const response = await axios.patch(url, body);
+  const response = await axios.patch(url, body, { timeout: SAVE_TIMEOUT_MS });
   return response?.data?.result?.[body.request.contents[0].contentId];
 };
 
-// No answer (offline), expired session (401) or a server error: may work later.
+// Session expired or not accepted (401/403): may work after logging in again.
+const isLoginError = (error) => [401, 403].includes(error?.response?.status);
+
+// No answer (offline, timeout), login error or a server error: may work later.
+// Anything that isn't a request error (a bug, a broken stored entry) is final.
 const isRetriableSaveError = (error) => {
-  const status = error?.response?.status;
-  return !status || status === 401 || status === 408 || status === 429 || status >= 500;
+  if (!axios.isAxiosError(error)) {
+    return false;
+  }
+  const status = error.response?.status;
+  return !status || isLoginError(error) || status === 408 || status === 429 || status >= 500;
 };
 
 // Tries a couple more times for short outages. An expired session won't fix
-// itself in seconds, so a 401 is not retried here.
+// itself in seconds, so a login error is not retried here.
 const sendAttemptWithRetries = async (body) => {
   for (let tryNumber = 0; ; tryNumber++) {
     try {
       return await sendAttempt(body);
     } catch (error) {
       const retry = tryNumber < SAVE_RETRY_DELAYS_MS.length &&
-        isRetriableSaveError(error) && error?.response?.status !== 401;
+        isRetriableSaveError(error) && !isLoginError(error);
       if (!retry) {
         throw error;
       }
@@ -111,24 +124,39 @@ const sendAttemptWithRetries = async (body) => {
   }
 };
 
-/**
- * Sends this learner's attempts kept on this device. Called on app start and
- * when the browser comes back online (App.js). Stops at the first one that
- * still can't get through (offline / logged out), to try again next time.
- */
-export const syncPendingAttempts = async (userId) => {
-  const mine = readPendingAttempts().filter((body) => userId && body?.request?.userId === userId);
+const runSync = async (userId) => {
+  const mine = readPendingAttempts().filter((body) =>
+    userId && body?.request?.userId === userId && !attemptsBeingSaved.has(attemptIdOf(body)));
   for (const body of mine) {
     try {
       await sendAttempt(body);
     } catch (error) {
       if (isRetriableSaveError(error)) {
-        return;
+        // Offline or logged out: the rest would fail too, so try again later.
+        if (!error.response || error.response.status === 401) {
+          return;
+        }
+        // This one failed (server error, not accepted): keep it, try the others.
+        continue;
       }
     }
-    // Saved, or refused for good (e.g. batch closed): nothing more to do here.
+    // Saved, or refused for good (e.g. batch closed), or a broken entry.
     dropPendingAttempt(attemptIdOf(body));
   }
+};
+
+/**
+ * Sends this learner's attempts kept on this device. Called on app start and
+ * when the browser comes back online (App.js). Only one sync runs at a time,
+ * and an attempt a fresh save is still sending is left to that save.
+ */
+export const syncPendingAttempts = (userId) => {
+  if (!syncInFlight) {
+    syncInFlight = runSync(userId).finally(() => {
+      syncInFlight = null;
+    });
+  }
+  return syncInFlight;
 };
 
 // Overlay states other than "checking":
@@ -160,7 +188,7 @@ const buildAssessmentMessage = (result, t) => {
     return t("ASSESSMENT_PASSED_MESSAGE");
   }
   if (result.status === "not_saved") {
-    return t("ASSESSMENT_NOT_SAVED_MESSAGE");
+    return t(result.refused ? "ASSESSMENT_REFUSED_MESSAGE" : "ASSESSMENT_NOT_SAVED_MESSAGE");
   }
   if (result.status === "unconfirmed") {
     return t("ASSESSMENT_UNCONFIRMED_MESSAGE");
@@ -194,7 +222,7 @@ const AssessmentResultOverlay = ({ result, onRedo }) => {
 
   if (result.status === "checking") {
     return (
-      <Box className="assessment-result">
+      <Box className="assessment-result" role="status" aria-live="polite">
         <Typography className="assessment-result__message">
           {t("ASSESSMENT_CHECKING_RESULT")}
         </Typography>
@@ -204,11 +232,12 @@ const AssessmentResultOverlay = ({ result, onRedo }) => {
 
   const passed = result.status === "passed";
   const showCertificateHint = passed && Number.isFinite(result.criteria);
+  // A refusal (e.g. batch closed) would be refused again, so no Redo for it.
   const showRedo =
-    ["failed", "not_saved"].includes(result.status) && !result.attemptsExhausted;
+    ["failed", "not_saved"].includes(result.status) && !result.attemptsExhausted && !result.refused;
 
   return (
-    <Box className="assessment-result">
+    <Box className="assessment-result" role="status" aria-live="polite">
       <Box
         className={`assessment-result__icon assessment-result__icon--${result.status}`}
         aria-hidden="true"
@@ -292,9 +321,6 @@ const Player = () => {
   const [playerContent, setPlayerContent] = useState();
   const [noPreviewAvailable, setNoPreviewAvailable] = useState(false);
   const [isEndEventReceived, setIsEndEventReceived] = useState(false);
-  // Timestamp of the last END event. Separate from isEndEventReceived, which is
-  // reset once the content state has been submitted.
-  const [assessmentEndedAt, setAssessmentEndedAt] = useState(null);
   // null while the player is running; otherwise { status, score, maxScore, criteria }
   // where status is "checking" or one of the RESULT_TITLES keys.
   const [assessmentResult, setAssessmentResult] = useState(null);
@@ -349,7 +375,6 @@ const Player = () => {
       // The previous item's result must not carry over to this one.
       attemptTokenRef.current += 1;
       setAssessmentResult(null);
-      setAssessmentEndedAt(null);
     }
 
     if (newCourseId) setCourseId(newCourseId);
@@ -427,7 +452,6 @@ const Player = () => {
         "END event received. Waiting for assessEvents to match propLength..."
       );
       setIsEndEventReceived(true); // mark END event received
-      setAssessmentEndedAt(Date.now());
       // await updateContentState(2);
     } else if (data.eid === "START" && playerType === "ecml") {
       // console.log("Processing START event for ecml");
@@ -555,7 +579,7 @@ const Player = () => {
         batchId,
         fields: ["progress", "score"],
       },
-    });
+    }, { timeout: READ_TIMEOUT_MS });
     const entry = response?.data?.result?.contentList?.find(
       (item) => item?.contentId === contentId
     );
@@ -586,7 +610,7 @@ const Player = () => {
       if (!criteriaKnown) {
         try {
           const url = `${urlConfig.URLS.LEARNER_PREFIX}${urlConfig.URLS.BATCH.GET_DETAILS}/${batchId}`;
-          const response = await axios.get(url);
+          const response = await axios.get(url, { timeout: READ_TIMEOUT_MS });
           requiredScore = readRequiredScore(response?.data?.result);
           criteriaKnown = true;
           criteriaCacheRef.current = { batchId, known: true, value: requiredScore };
@@ -683,9 +707,18 @@ const Player = () => {
         ],
       },
     };
+    const showStatus = (status, extra = {}) => {
+      if (showResult && attemptTokenRef.current === token) {
+        setAssessmentResult({ status, ...extra });
+      }
+    };
+    // Shown only once a save actually starts, so an assessment that ends
+    // without answers never leaves the overlay stuck on "checking".
+    showStatus("checking");
     // Kept on this device before anything else, so the attempt survives a
     // failed save or a closed tab; removed once the server has answered for good.
     const keptOnDevice = keepPendingAttempt(requestBody);
+    attemptsBeingSaved.add(attemptId);
 
     // Count before the save, to spot the new attempt if the server's
     // recorded attempts carry no attemptId.
@@ -698,11 +731,6 @@ const Player = () => {
       }
     }
 
-    const showStatus = (status) => {
-      if (showResult && attemptTokenRef.current === token) {
-        setAssessmentResult({ status });
-      }
-    };
     let saveStatus;
     try {
       saveStatus = await sendAttemptWithRetries(requestBody);
@@ -713,18 +741,26 @@ const Player = () => {
         dropPendingAttempt(attemptId);
         showStatus("not_saved");
       } else {
-        showStatus(error?.response?.status === 401 ? "login_again" : "kept_on_device");
+        showStatus(isLoginError(error) ? "login_again" : "kept_on_device");
       }
       return;
+    } finally {
+      attemptsBeingSaved.delete(attemptId);
     }
-    dropPendingAttempt(attemptId);
-    if (saveStatus !== undefined && saveStatus !== "SUCCESS") {
+    if (saveStatus === "SUCCESS") {
+      dropPendingAttempt(attemptId);
+    } else if (saveStatus !== undefined) {
+      // Refused (e.g. "BATCH NOT STARTED OR BATCH CLOSED"): sending again won't help.
       console.error("Attempt not saved:", saveStatus);
-      showStatus("not_saved");
+      dropPendingAttempt(attemptId);
+      showStatus("not_saved", { refused: true });
       return;
     }
+    // No answer for this content: the device copy stays and is sent again later.
     console.log("Assessment state updated successfully");
-    setHybridCtaVisible(true);
+    if (attemptTokenRef.current === token) {
+      setHybridCtaVisible(true);
+    }
 
     if (showResult) {
       await resolveAssessmentResult({ token, attemptId, countBeforeSave });
@@ -740,19 +776,14 @@ const Player = () => {
     resolveAssessmentResult,
   ]);
 
-  // Show "checking" as soon as an assessment ends. The result itself follows
-  // the save (updateContentStateForAssessment).
-  useEffect(() => {
-    if (!assessmentEndedAt || !isAssessmentContent || !_userId || !batchId || !courseId) {
-      return;
-    }
-    setAssessmentResult((current) => current || { status: "checking" });
-  }, [assessmentEndedAt, isAssessmentContent, _userId, batchId, courseId]);
+  // Results still being worked out are dropped once the player is left.
+  useEffect(() => () => {
+    attemptTokenRef.current += 1;
+  }, []);
 
   const redoAssessment = useCallback(() => {
     attemptTokenRef.current += 1;
     setAssessmentResult(null);
-    setAssessmentEndedAt(null);
     setAssessEvents([]);
     setPropLength(undefined);
     setIsEndEventReceived(false);

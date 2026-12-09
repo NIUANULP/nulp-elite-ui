@@ -459,6 +459,7 @@
   "REDO": "Redo",
   "ASSESSMENT_NOT_SAVED_TITLE": "Your attempt was not saved",
   "ASSESSMENT_NOT_SAVED_MESSAGE": "Something went wrong while saving your attempt. Please try again, and if this keeps happening, contact the Helpdesk.",
+  "ASSESSMENT_REFUSED_MESSAGE": "This course batch isn't accepting attempts right now. It may not have started yet or may have ended. Please contact the course administrator or the Helpdesk.",
   "ASSESSMENT_UNCONFIRMED_TITLE": "We couldn't load your result",
   "ASSESSMENT_UNCONFIRMED_MESSAGE": "Something went wrong. Please check the course page for your result, and if it isn't there, contact the Helpdesk."
 }
