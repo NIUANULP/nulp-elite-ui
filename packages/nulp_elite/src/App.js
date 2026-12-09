@@ -17,7 +17,7 @@ import CategoryPage from "pages/content/CategoryPage";
 import LearningHistory from "pages/profile/learningHistory";
 import continueLearning from "pages/profile/continueLearning";
 import JoinCourse from "pages/content/joinCourse";
-import Player from "pages/content/Player";
+import Player, { syncPendingAttempts } from "pages/content/Player";
 import Otp from "pages/registration/Otp";
 import PDFContent from "pages/content/pdf";
 import NoResult from "pages/content/noResultFound";
@@ -289,6 +289,18 @@ function App() {
     ["translation"],
     `${process.env.PUBLIC_URL}/locales/{{lng}}/{{ns}}.json`
   );
+  // Send assessment attempts this device kept because their save failed
+  // (expired session, no internet): now, after login, and when back online.
+  useEffect(() => {
+    if (!_userId || _userId.trim() === "") return undefined;
+    const sync = () => {
+      void syncPendingAttempts(_userId);
+    };
+    sync();
+    window.addEventListener("online", sync);
+    return () => window.removeEventListener("online", sync);
+  }, [_userId]);
+
   useEffect(() => {
     if (!_userId || _userId.trim() === "") return;
     const fetchUserData = async () => {

@@ -33,10 +33,149 @@ import { isEmpty, set } from "lodash";
 const urlConfig = require("../../configs/urlConfig.json");
 const routeConfig = require("../../configs/routeConfig.json");
 
-// Message under the pass/fail title. Kept free of nested ternaries (S3358).
+// How long to wait for the server to score a saved attempt. Scores are worked
+// out by a background job a few seconds after the save.
+const RESULT_POLL_INTERVAL_MS = 3000;
+const RESULT_POLL_TRIES = 10;
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// ---- Attempts kept on this device -------------------------------------------
+// A save that fails because the session expired, the internet dropped or the
+// server errored never reaches the portal, so the server can't keep a copy.
+// The browser keeps it instead (before sending) and sends it again on the next
+// visit after login and when the connection comes back. Same attemptId, so a
+// repeat replaces the attempt and never adds a second one.
+const PENDING_ATTEMPTS_KEY = "nulp.pendingAssessmentAttempts";
+const MAX_PENDING_ATTEMPTS = 20; // localStorage is ~5 MB; one attempt is ~20-60 KB
+const SAVE_RETRY_DELAYS_MS = [2000, 5000];
+
+const attemptIdOf = (body) => body?.request?.assessments?.[0]?.attemptId;
+
+const readPendingAttempts = () => {
+  try {
+    const list = JSON.parse(localStorage.getItem(PENDING_ATTEMPTS_KEY));
+    return Array.isArray(list) ? list : [];
+  } catch (error) {
+    return [];
+  }
+};
+
+// Returns false when the browser couldn't store it (full, or storage blocked).
+const writePendingAttempts = (list) => {
+  try {
+    localStorage.setItem(PENDING_ATTEMPTS_KEY, JSON.stringify(list.slice(-MAX_PENDING_ATTEMPTS)));
+    return true;
+  } catch (error) {
+    console.error("Unable to keep the assessment attempt on this device:", error);
+    return false;
+  }
+};
+
+const keepPendingAttempt = (body) =>
+  writePendingAttempts([
+    ...readPendingAttempts().filter((item) => attemptIdOf(item) !== attemptIdOf(body)),
+    body,
+  ]);
+
+const dropPendingAttempt = (attemptId) =>
+  writePendingAttempts(readPendingAttempts().filter((item) => attemptIdOf(item) !== attemptId));
+
+// Sends one attempt; returns the LMS's answer for it: "SUCCESS" or the reason
+// it refused (it answers 200 either way, e.g. "BATCH NOT STARTED OR BATCH CLOSED").
+const sendAttempt = async (body) => {
+  const url = `${urlConfig.URLS.CONTENT_PREFIX}${urlConfig.URLS.COURSE.USER_CONTENT_STATE_UPDATE}`;
+  const response = await axios.patch(url, body);
+  return response?.data?.result?.[body.request.contents[0].contentId];
+};
+
+// No answer (offline), expired session (401) or a server error: may work later.
+const isRetriableSaveError = (error) => {
+  const status = error?.response?.status;
+  return !status || status === 401 || status === 408 || status === 429 || status >= 500;
+};
+
+// Tries a couple more times for short outages. An expired session won't fix
+// itself in seconds, so a 401 is not retried here.
+const sendAttemptWithRetries = async (body) => {
+  for (let tryNumber = 0; ; tryNumber++) {
+    try {
+      return await sendAttempt(body);
+    } catch (error) {
+      const retry = tryNumber < SAVE_RETRY_DELAYS_MS.length &&
+        isRetriableSaveError(error) && error?.response?.status !== 401;
+      if (!retry) {
+        throw error;
+      }
+      await wait(SAVE_RETRY_DELAYS_MS[tryNumber]);
+    }
+  }
+};
+
+/**
+ * Sends this learner's attempts kept on this device. Called on app start and
+ * when the browser comes back online (App.js). Stops at the first one that
+ * still can't get through (offline / logged out), to try again next time.
+ */
+export const syncPendingAttempts = async (userId) => {
+  const mine = readPendingAttempts().filter((body) => userId && body?.request?.userId === userId);
+  for (const body of mine) {
+    try {
+      await sendAttempt(body);
+    } catch (error) {
+      if (isRetriableSaveError(error)) {
+        return;
+      }
+    }
+    // Saved, or refused for good (e.g. batch closed): nothing more to do here.
+    dropPendingAttempt(attemptIdOf(body));
+  }
+};
+
+// Overlay states other than "checking":
+//   passed / failed - from the scores the server recorded
+//   completed       - scored, but the batch has no pass mark to pass or fail
+//   submitted       - saved, but no score yet; the portal's nightly job fixes it
+//   kept_on_device  - couldn't reach the server; sent again automatically later
+//   login_again     - session expired; sent again automatically after login
+//   not_saved       - the save was refused, or failed for good
+//   unconfirmed     - score found, but the pass mark couldn't be loaded
+const RESULT_ICONS = {
+  passed: "✓", failed: "✕", completed: "✓", submitted: "✓",
+  kept_on_device: "!", login_again: "!", not_saved: "✕", unconfirmed: "!",
+};
+const RESULT_TITLES = {
+  passed: "ASSESSMENT_PASSED_TITLE",
+  completed: "ASSESSMENT_COMPLETED_TITLE",
+  submitted: "ASSESSMENT_SUBMITTED_TITLE",
+  kept_on_device: "ASSESSMENT_KEPT_ON_DEVICE_TITLE",
+  login_again: "ASSESSMENT_LOGIN_AGAIN_TITLE",
+  failed: "ASSESSMENT_FAILED_TITLE",
+  not_saved: "ASSESSMENT_NOT_SAVED_TITLE",
+  unconfirmed: "ASSESSMENT_UNCONFIRMED_TITLE",
+};
+
+// Message under the result title. Kept free of nested ternaries (S3358).
 const buildAssessmentMessage = (result, t) => {
   if (result.status === "passed") {
     return t("ASSESSMENT_PASSED_MESSAGE");
+  }
+  if (result.status === "not_saved") {
+    return t("ASSESSMENT_NOT_SAVED_MESSAGE");
+  }
+  if (result.status === "unconfirmed") {
+    return t("ASSESSMENT_UNCONFIRMED_MESSAGE");
+  }
+  if (result.status === "submitted") {
+    return t("ASSESSMENT_SUBMITTED_MESSAGE");
+  }
+  if (result.status === "kept_on_device") {
+    return t("ASSESSMENT_KEPT_ON_DEVICE_MESSAGE");
+  }
+  if (result.status === "login_again") {
+    return t("ASSESSMENT_LOGIN_AGAIN_MESSAGE");
+  }
+  if (result.status === "completed") {
+    return `${t("YOU_SCORED")} ${result.score}/${result.maxScore}.`;
   }
   const outcome = result.attemptsExhausted
     ? t("MAX_ATTEMPTS_EXCEEDED")
@@ -65,7 +204,8 @@ const AssessmentResultOverlay = ({ result, onRedo }) => {
 
   const passed = result.status === "passed";
   const showCertificateHint = passed && Number.isFinite(result.criteria);
-  const showRedo = !passed && !result.attemptsExhausted;
+  const showRedo =
+    ["failed", "not_saved"].includes(result.status) && !result.attemptsExhausted;
 
   return (
     <Box className="assessment-result">
@@ -73,12 +213,12 @@ const AssessmentResultOverlay = ({ result, onRedo }) => {
         className={`assessment-result__icon assessment-result__icon--${result.status}`}
         aria-hidden="true"
       >
-        {passed ? "✓" : "✕"}
+        {RESULT_ICONS[result.status]}
       </Box>
       <Typography
         className={`assessment-result__title assessment-result__title--${result.status}`}
       >
-        {passed ? t("ASSESSMENT_PASSED_TITLE") : t("ASSESSMENT_FAILED_TITLE")}
+        {t(RESULT_TITLES[result.status])}
       </Typography>
       <Typography className="assessment-result__message">
         {buildAssessmentMessage(result, t)}
@@ -156,7 +296,7 @@ const Player = () => {
   // reset once the content state has been submitted.
   const [assessmentEndedAt, setAssessmentEndedAt] = useState(null);
   // null while the player is running; otherwise { status, score, maxScore, criteria }
-  // where status is "checking" | "passed" | "failed".
+  // where status is "checking" or one of the RESULT_TITLES keys.
   const [assessmentResult, setAssessmentResult] = useState(null);
   // Bumped to remount the player iframe, which restarts the content.
   const [playerInstance, setPlayerInstance] = useState(0);
@@ -164,10 +304,9 @@ const Player = () => {
   // it is fetched once and reused - each Redo previously fired it again, adding
   // an extra concurrent authenticated request on every attempt.
   const criteriaCacheRef = useRef({ batchId: null, known: false, value: undefined });
-  // Attempts made so far this session (the initial load counts as attempt 1),
-  // as a floor under the server's recorded count - see the comment in
-  // resolveAssessmentResult on why the two can disagree by one.
-  const attemptsThisSessionRef = useRef(1);
+  // Bumped on Redo and when moving to another item, so a result still being
+  // fetched for the previous attempt is dropped instead of shown.
+  const attemptTokenRef = useRef(0);
 
   // const playerUrl = `${window.location.origin}/newplayer`;
   const playerUrl =
@@ -207,8 +346,12 @@ const Player = () => {
       setPropLength(undefined);
       setIsEndEventReceived(false);
       setHasCalledUpdateAPI(false);
+      // The previous item's result must not carry over to this one.
+      attemptTokenRef.current += 1;
+      setAssessmentResult(null);
+      setAssessmentEndedAt(null);
     }
-    
+
     if (newCourseId) setCourseId(newCourseId);
     if (newBatchId) setBatchId(newBatchId);
     
@@ -267,6 +410,11 @@ const Player = () => {
       setAssessEvents((prevAssessEvents) => {
         console.log("Previous assessEvents:", prevAssessEvents);
 
+        // Same event delivered twice (same mid): keep one, so the saved
+        // attempt never carries copies of an answer.
+        if (data.mid && prevAssessEvents.some((event) => event?.mid === data.mid)) {
+          return prevAssessEvents;
+        }
         const updatedAssessEvents = [...prevAssessEvents, data];
         console.log("Updated assessEvents:", updatedAssessEvents);
 
@@ -336,50 +484,10 @@ const Player = () => {
     return hashValue;
   };
 
-  const updateContentStateForAssessment = useCallback(async () => {
-    if (!_userId) {
-      return;
-    }
-    // await updateContentState(2);
-    try {
-      console.log("end assessment", courseId);
-      const url = `${urlConfig.URLS.CONTENT_PREFIX}${urlConfig.URLS.COURSE.USER_CONTENT_STATE_UPDATE}`;
-      const requestBody = {
-        request: {
-          userId: _userId,
-          contents: [
-            {
-              contentId: contentId,
-              batchId: batchId,
-              status: 2,
-              courseId: courseId,
-              lastAccessTime: formatDate(),
-            },
-          ],
-          assessments: [
-            {
-              assessmentTs: getCurrentTimestamp(),
-              batchId: batchId,
-              courseId: courseId,
-              userId: _userId,
-              attemptId: attemptid(),
-              contentId: contentId,
-              events: assessEvents,
-            },
-          ],
-        },
-      };
-      const response = await axios.patch(url, requestBody);
-      console.log("Assessment state updated successfully");
-      setHybridCtaVisible(true);
-    } catch (error) {
-      console.error("Error updating content state:", error);
-    }
-  }, [_userId, contentId, batchId, courseId, assessEvents]);
-
   // ── Assessment result ─────────────────────────────────────────────────────
-  // Shown over the player once an assessment ends: whether the learner cleared
-  // the batch's pass criteria. Mirrors the check the course page does.
+  // Shown over the player once an assessment ends. The score comes from what
+  // the server recorded, worked out the same way as the course page
+  // (joinCourse.js): best recorded attempt against the batch's pass mark.
 
   const isAssessmentContent = useMemo(() => {
     const primaryCategory = (lesson?.primaryCategory || "").toLowerCase();
@@ -387,40 +495,25 @@ const Player = () => {
     return primaryCategory === "course assessment" || contentType === "selfassess";
   }, [lesson]);
 
-  // Score of the attempt that just finished, from its ASSESS telemetry.
-  const scoreFromAssessEvents = (events) => {
-    let score = 0;
-    let maxScore = 0;
-    (events || []).forEach((event) => {
-      const edata = event?.edata;
-      if (typeof edata?.score === "number") {
-        score += edata.score;
-      }
-      if (typeof edata?.item?.maxscore === "number") {
-        maxScore += edata.item.maxscore;
-      }
-    });
-    return { score, maxScore };
-  };
-
-  // Pass percentage off the batch certificate template, or undefined when the
-  // batch has none configured.
-  const readScoreCriteria = (result) => {
+  // Pass percentage, as the course page works it out: 70 when the batch has
+  // no certificate, the certificate's assessment score when it has one, and
+  // no pass mark when the certificate sets no score.
+  const readRequiredScore = (result) => {
     const response = result?.response;
-    const certTemplates = response?.certTemplates || response?.cert_templates;
+    const certTemplates = response?.certTemplates;
     if (!certTemplates || typeof certTemplates !== "object") {
-      return undefined;
+      return 70;
     }
     const templateId = Object.keys(certTemplates)[0];
-    const criteria = certTemplates[templateId]?.criteria?.assessment;
+    const criteria =
+      certTemplates[templateId]?.criteria?.assessment ||
+      response?.cert_templates?.[templateId]?.criteria?.assessment;
     const value = Number(criteria?.score?.[">="]);
-    return Number.isFinite(value) ? value : undefined;
+    return Number.isFinite(value) && value > 0 ? value : undefined;
   };
 
   // Max attempts allowed for this content, from the batch's course hierarchy -
-  // the same source and fallback the course page already uses to show
-  // "X/Y attempts left" before the learner even opens the content, so the
-  // limit enforced here always matches what was advertised there.
+  // the same source and fallback the course page uses.
   const findMaxAttempts = (targetContentId, children) => {
     for (const child of children || []) {
       if (child.children) {
@@ -434,157 +527,230 @@ const Player = () => {
     return 10; // Default if not found - matches joinCourse.js's own fallback.
   };
 
-  // Attempts already recorded on the server for this content.
-  const readRecordedAttemptCount = (result) => {
-    const entry = result?.contentList?.find(
-      (item) => item?.contentId === contentId
-    );
-    return Array.isArray(entry?.score) ? entry.score.length : 0;
-  };
-
-  // Best percentage across the attempts the server already has on record.
-  const readRecordedBestPercentage = (result) => {
-    const entry = result?.contentList?.find(
-      (item) => item?.contentId === contentId
-    );
-    if (!Array.isArray(entry?.score) || entry.score.length === 0) {
-      return undefined;
-    }
-    const best = entry.score.reduce((bestSoFar, current) =>
-      Number.parseFloat(current.totalScore) >
-      Number.parseFloat(bestSoFar.totalScore)
+  // Best recorded attempt, picked like the course page's findBestScore: the
+  // attempt with the highest totalScore.
+  const findBestScore = (attempts) => {
+    const best = attempts.reduce((bestSoFar, current) =>
+      Number.parseFloat(current?.totalScore) >
+      Number.parseFloat(bestSoFar?.totalScore)
         ? current
         : bestSoFar
     );
-    const scored = Number.parseFloat(best.totalScore);
-    const maxScore = Number.parseFloat(best.totalMaxScore);
-    if (!Number.isFinite(scored) || !Number.isFinite(maxScore) || !maxScore) {
-      return undefined;
+    const score = Number.parseFloat(best?.totalScore);
+    const maxScore = Number.parseFloat(best?.totalMaxScore);
+    if (!Number.isFinite(score) || !Number.isFinite(maxScore) || maxScore <= 0) {
+      return null;
     }
-    return (scored / maxScore) * 100;
+    return { score, maxScore, percentage: (score / maxScore) * 100 };
   };
 
-  const resolveAssessmentResult = useCallback(async () => {
-    const { score, maxScore } = scoreFromAssessEvents(assessEvents);
-    const currentAttempt = maxScore > 0 ? (score / maxScore) * 100 : undefined;
-    setAssessmentResult({ status: "checking", score, maxScore });
+  // Attempts the server has recorded for this content.
+  const readRecordedAttempts = useCallback(async () => {
+    const url = `${urlConfig.URLS.CONTENT_PREFIX}${urlConfig.URLS.COURSE.USER_CONTENT_STATE_READ}`;
+    const response = await axios.post(url, {
+      request: {
+        userId: _userId,
+        courseId,
+        contentIds: [contentId],
+        batchId,
+        fields: ["progress", "score"],
+      },
+    });
+    const entry = response?.data?.result?.contentList?.find(
+      (item) => item?.contentId === contentId
+    );
+    return Array.isArray(entry?.score) ? entry.score : [];
+  }, [_userId, courseId, contentId, batchId]);
 
-    // Both APIs need a session. Without one we cannot confirm a pass, and we
-    // must not claim one. Attempt limits can't be resolved without course
-    // context either, so Redo stays available - same as the legacy plugin,
-    // which only enforced this for "Course Assessment" content.
-    if (!_userId || !batchId || !courseId) {
-      setAssessmentResult({ status: "failed", score, maxScore });
+  // Whether the server has scored the attempt we just saved. Matched by
+  // attemptId when the server returns ids, otherwise by the attempt count
+  // going up since before the save.
+  const hasSavedAttempt = (attempts, attemptId, countBeforeSave) => {
+    if (attempts.some((attempt) => attempt?.attemptId)) {
+      return attempts.some((attempt) => attempt?.attemptId === attemptId);
+    }
+    if (!Number.isInteger(countBeforeSave)) {
+      return undefined; // No ids and no count to compare with: can't tell.
+    }
+    return attempts.length > countBeforeSave;
+  };
+
+  const resolveAssessmentResult = useCallback(
+    async ({ token, attemptId, countBeforeSave }) => {
+      const isCurrent = () => attemptTokenRef.current === token;
+
+      // Pass mark doesn't change between attempts, so it is read once per batch.
+      let criteriaKnown =
+        criteriaCacheRef.current.batchId === batchId && criteriaCacheRef.current.known;
+      let requiredScore = criteriaKnown ? criteriaCacheRef.current.value : undefined;
+      if (!criteriaKnown) {
+        try {
+          const url = `${urlConfig.URLS.LEARNER_PREFIX}${urlConfig.URLS.BATCH.GET_DETAILS}/${batchId}`;
+          const response = await axios.get(url);
+          requiredScore = readRequiredScore(response?.data?.result);
+          criteriaKnown = true;
+          criteriaCacheRef.current = { batchId, known: true, value: requiredScore };
+        } catch (error) {
+          console.error("Unable to read batch pass criteria:", error);
+        }
+      }
+
+      // Wait for the server to score the attempt that was just saved.
+      let attempts = null;
+      for (let tryNumber = 0; tryNumber < RESULT_POLL_TRIES; tryNumber++) {
+        if (tryNumber > 0) {
+          await wait(RESULT_POLL_INTERVAL_MS);
+        }
+        if (!isCurrent()) {
+          return;
+        }
+        try {
+          const recorded = await readRecordedAttempts();
+          if (hasSavedAttempt(recorded, attemptId, countBeforeSave)) {
+            attempts = recorded;
+            break;
+          }
+        } catch (error) {
+          console.error("Unable to read recorded assessment scores:", error);
+        }
+      }
+      if (!isCurrent()) {
+        return;
+      }
+
+      // Saved, but no score yet (scoring lag, or the read failed). The portal
+      // keeps a copy of the attempt and its nightly job re-sends it if needed.
+      const best = attempts ? findBestScore(attempts) : null;
+      if (!best) {
+        setAssessmentResult({ status: "submitted" });
+        return;
+      }
+      if (!criteriaKnown) {
+        setAssessmentResult({ status: "unconfirmed" });
+        return;
+      }
+
+      const maxAttempts = courseHierarchy?.children
+        ? findMaxAttempts(contentId, courseHierarchy.children)
+        : 10;
+      // No pass mark on the batch: nothing to pass or fail, as on the course page.
+      let status = "completed";
+      if (requiredScore !== undefined) {
+        status = best.percentage < requiredScore ? "failed" : "passed";
+      }
+      setAssessmentResult({
+        status,
+        score: best.score,
+        maxScore: best.maxScore,
+        criteria: requiredScore,
+        attemptsExhausted: attempts.length >= maxAttempts,
+      });
+    },
+    [batchId, contentId, courseHierarchy, readRecordedAttempts]
+  );
+
+  const updateContentStateForAssessment = useCallback(async () => {
+    if (!_userId) {
       return;
     }
+    const token = attemptTokenRef.current;
+    const attemptId = attemptid();
+    const showResult = isAssessmentContent && Boolean(batchId && courseId);
 
-    const maxAttempts = courseHierarchy?.children
-      ? findMaxAttempts(contentId, courseHierarchy.children)
-      : undefined;
+    console.log("end assessment", courseId);
+    const requestBody = {
+      request: {
+        userId: _userId,
+        contents: [
+          {
+            contentId: contentId,
+            batchId: batchId,
+            status: 2,
+            courseId: courseId,
+            lastAccessTime: formatDate(),
+          },
+        ],
+        assessments: [
+          {
+            assessmentTs: getCurrentTimestamp(),
+            batchId: batchId,
+            courseId: courseId,
+            userId: _userId,
+            attemptId: attemptId,
+            contentId: contentId,
+            events: assessEvents,
+          },
+        ],
+      },
+    };
+    // Kept on this device before anything else, so the attempt survives a
+    // failed save or a closed tab; removed once the server has answered for good.
+    const keptOnDevice = keepPendingAttempt(requestBody);
 
-    // Reuse the criteria from an earlier attempt this session instead of
-    // firing another authenticated request - see criteriaCacheRef above.
-    let criteriaKnown = criteriaCacheRef.current.batchId === batchId
-      && criteriaCacheRef.current.known;
-    let criteria = criteriaKnown ? criteriaCacheRef.current.value : undefined;
-
-    if (!criteriaKnown) {
+    // Count before the save, to spot the new attempt if the server's
+    // recorded attempts carry no attemptId.
+    let countBeforeSave = null;
+    if (showResult) {
       try {
-        const url = `${urlConfig.URLS.LEARNER_PREFIX}${urlConfig.URLS.BATCH.GET_DETAILS}/${batchId}`;
-        const response = await axios.get(url);
-        criteria = readScoreCriteria(response?.data?.result);
-        criteriaKnown = true;
-        criteriaCacheRef.current = { batchId, known: true, value: criteria };
+        countBeforeSave = (await readRecordedAttempts()).length;
       } catch (error) {
-        console.error("Unable to read batch pass criteria:", error);
+        console.error("Unable to read recorded assessment scores:", error);
       }
     }
 
-    // Sequenced after the criteria request rather than run alongside it -
-    // firing two authenticated requests together is what makes a Keycloak
-    // grant-refresh race (see server.js's stale-session check) far more
-    // likely to clear the portal session cookie mid-request.
-    let recordedBest;
-    let recordedAttemptCount = 0;
+    const showStatus = (status) => {
+      if (showResult && attemptTokenRef.current === token) {
+        setAssessmentResult({ status });
+      }
+    };
+    let saveStatus;
     try {
-      const url = `${urlConfig.URLS.CONTENT_PREFIX}${urlConfig.URLS.COURSE.USER_CONTENT_STATE_READ}`;
-      const response = await axios.post(url, {
-        request: {
-          userId: _userId,
-          courseId,
-          contentIds: [contentId],
-          batchId,
-          fields: ["progress", "score"],
-        },
-      });
-      recordedBest = readRecordedBestPercentage(response?.data?.result);
-      recordedAttemptCount = readRecordedAttemptCount(response?.data?.result);
+      saveStatus = await sendAttemptWithRetries(requestBody);
     } catch (error) {
-      console.error("Unable to read recorded assessment scores:", error);
-    }
-
-    // The attempt that just finished is submitted to the server on a short
-    // delay (see updateContentStateForAssessment), so it may not be reflected
-    // in recordedAttemptCount yet - the +1 accounts for it, same as the legacy
-    // plugin's "content.currentAttempt = content.currentAttempt + 1". The
-    // session-local counter is a floor under that, in case the server call
-    // above failed or the delayed submit landed even later than expected.
-    const attemptsUsed = Math.max(
-      recordedAttemptCount + 1,
-      attemptsThisSessionRef.current
-    );
-    const attemptsExhausted =
-      maxAttempts !== undefined && attemptsUsed >= maxAttempts;
-
-    // The attempt that just finished may not have reached the server yet, so it
-    // is considered alongside what is on record.
-    const percentages = [recordedBest, currentAttempt].filter((value) =>
-      Number.isFinite(value)
-    );
-    const bestPercentage = percentages.length
-      ? Math.max(...percentages)
-      : undefined;
-
-    // Could not reach the criteria - say nothing about passing.
-    if (!criteriaKnown) {
-      setAssessmentResult({ status: "failed", score, maxScore, attemptsExhausted });
+      console.error("Error updating content state:", error);
+      if (!isRetriableSaveError(error) || !keptOnDevice) {
+        // Refused for good, or the browser couldn't keep a copy to send later.
+        dropPendingAttempt(attemptId);
+        showStatus("not_saved");
+      } else {
+        showStatus(error?.response?.status === 401 ? "login_again" : "kept_on_device");
+      }
       return;
     }
-    // Batch genuinely has no pass criteria - nothing to fail against.
-    if (criteria === undefined) {
-      setAssessmentResult({ status: "passed", score, maxScore });
+    dropPendingAttempt(attemptId);
+    if (saveStatus !== undefined && saveStatus !== "SUCCESS") {
+      console.error("Attempt not saved:", saveStatus);
+      showStatus("not_saved");
       return;
     }
-    setAssessmentResult({
-      status:
-        Number.isFinite(bestPercentage) && bestPercentage >= criteria
-          ? "passed"
-          : "failed",
-      score,
-      maxScore,
-      criteria,
-      attemptsExhausted,
-    });
-  }, [assessEvents, _userId, batchId, courseId, contentId, courseHierarchy]);
+    console.log("Assessment state updated successfully");
+    setHybridCtaVisible(true);
 
-  // resolveAssessmentResult is rebuilt whenever assessEvents changes, so the
-  // timestamp is tracked to keep this to one resolution per attempt.
-  const resolvedEndRef = useRef(null);
+    if (showResult) {
+      await resolveAssessmentResult({ token, attemptId, countBeforeSave });
+    }
+  }, [
+    _userId,
+    contentId,
+    batchId,
+    courseId,
+    assessEvents,
+    isAssessmentContent,
+    readRecordedAttempts,
+    resolveAssessmentResult,
+  ]);
 
+  // Show "checking" as soon as an assessment ends. The result itself follows
+  // the save (updateContentStateForAssessment).
   useEffect(() => {
-    if (!assessmentEndedAt || !isAssessmentContent) {
+    if (!assessmentEndedAt || !isAssessmentContent || !_userId || !batchId || !courseId) {
       return;
     }
-    if (resolvedEndRef.current === assessmentEndedAt) {
-      return;
-    }
-    resolvedEndRef.current = assessmentEndedAt;
-    resolveAssessmentResult();
-  }, [assessmentEndedAt, isAssessmentContent, resolveAssessmentResult]);
+    setAssessmentResult((current) => current || { status: "checking" });
+  }, [assessmentEndedAt, isAssessmentContent, _userId, batchId, courseId]);
 
   const redoAssessment = useCallback(() => {
-    attemptsThisSessionRef.current += 1;
-    resolvedEndRef.current = null;
+    attemptTokenRef.current += 1;
     setAssessmentResult(null);
     setAssessmentEndedAt(null);
     setAssessEvents([]);
