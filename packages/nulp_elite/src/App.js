@@ -17,7 +17,7 @@ import CategoryPage from "pages/content/CategoryPage";
 import LearningHistory from "pages/profile/learningHistory";
 import continueLearning from "pages/profile/continueLearning";
 import JoinCourse from "pages/content/joinCourse";
-import Player from "pages/content/Player";
+import Player, { syncPendingAttempts } from "pages/content/Player";
 import Otp from "pages/registration/Otp";
 import PDFContent from "pages/content/pdf";
 import NoResult from "pages/content/noResultFound";
@@ -52,6 +52,8 @@ import AllPublicContent from "pages/content/AllPublicContent";
 import JoinCoursePublic from "pages/content/joinCoursePublic";
 import JoinCourseSSO from "pages/content/joinCourseSSO";
 import PlayerSSO from "pages/content/playerSSO";
+// Delay before sending attempts kept on this device, after the app starts.
+const PENDING_SYNC_DELAY_MS = 10000;
 
 function App() {
   // const [t] = useTranslation();
@@ -289,6 +291,24 @@ function App() {
     ["translation"],
     `${process.env.PUBLIC_URL}/locales/{{lng}}/{{ns}}.json`
   );
+  // Send assessment attempts this device kept because their save failed
+  // (expired session, no internet): shortly after login, and when back online.
+  // The first sync waits for the app's own start-up requests: several
+  // authenticated requests at once make the Keycloak grant-refresh race
+  // (server.js stale-session check) far more likely to clear the session.
+  useEffect(() => {
+    if (!_userId || _userId.trim() === "") return undefined;
+    const sync = () => {
+      void syncPendingAttempts(_userId);
+    };
+    const firstSync = setTimeout(sync, PENDING_SYNC_DELAY_MS);
+    window.addEventListener("online", sync);
+    return () => {
+      clearTimeout(firstSync);
+      window.removeEventListener("online", sync);
+    };
+  }, [_userId]);
+
   useEffect(() => {
     if (!_userId || _userId.trim() === "") return;
     const fetchUserData = async () => {

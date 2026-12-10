@@ -42,25 +42,16 @@ const SunbirdPlayer = ({
   }, [mimeType])
 
   React.useEffect(() => {
-    const fetchData = () => {
-      console.log('url-------------------', url)
-      if ([`/content-player`, `/quml`, `/pdf`, `/video`].includes(url)) {
-        window.addEventListener(
-          'message',
-          (event) => {
-            handleEvent(event)
-            console.log('event-------------------', event)
-          },
-          false
-        )
-      }
+    if (![`/content-player`, `/quml`, `/pdf`, `/video`].includes(url)) {
+      return undefined
     }
-    fetchData()
-    return () => {
-      if ([`/content-player`, `/quml`, `/pdf`, `/video`].includes(url)) {
-        window.removeEventListener('message', (val) => {})
-      }
-    }
+    // Removed on unmount with the same function reference. Before, cleanup
+    // passed a new function, so each remount left one more listener and every
+    // player message (answers included) was handled once per leftover listener.
+    // Uses this render's handleEvent, as before, so trackData keeps building up.
+    const onMessage = (event) => handleEvent(event)
+    window.addEventListener('message', onMessage, false)
+    return () => window.removeEventListener('message', onMessage, false)
   }, [url])
 
   const handleEvent = (event) => {

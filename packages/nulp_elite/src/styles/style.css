@@ -281,6 +281,47 @@ button {
   color: #c62828;
 }
 
+/* Saved, score still on its way: neutral blue, not a pass or a fail. */
+.assessment-result__icon--submitted {
+  background: #1565c0;
+}
+
+.assessment-result__title--submitted {
+  color: #1565c0;
+}
+
+/* Scored, with no pass mark on the batch: shown like a pass. */
+.assessment-result__icon--completed {
+  background: #1b7a43;
+}
+
+.assessment-result__title--completed {
+  color: #1b7a43;
+}
+
+/* Attempt not saved: an error, so styled like a fail. */
+.assessment-result__icon--not_saved {
+  background: #c62828;
+}
+
+.assessment-result__title--not_saved {
+  color: #c62828;
+}
+
+/* Result couldn't be loaded, or the attempt is waiting on this device: amber,
+   not a fail. Text kept dark for contrast. */
+.assessment-result__icon--unconfirmed,
+.assessment-result__icon--kept_on_device,
+.assessment-result__icon--login_again {
+  background: #b26a00;
+}
+
+.assessment-result__title--unconfirmed,
+.assessment-result__title--kept_on_device,
+.assessment-result__title--login_again {
+  color: #8a5300;
+}
+
 .assessment-result__message {
   color: #424242;
   font-size: 16px !important;
