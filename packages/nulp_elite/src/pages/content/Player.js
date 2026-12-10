@@ -53,7 +53,7 @@ const PENDING_ATTEMPTS_KEY = "nulp.pendingAssessmentAttempts";
 // another's. localStorage is ~5 MB; one attempt is ~20-60 KB.
 const MAX_PENDING_PER_USER = 20;
 // An attempt that still can't be sent after this long is dropped.
-const PENDING_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const PENDING_MAX_AGE_MS = 2 * 24 * 60 * 60 * 1000;
 const SAVE_RETRY_DELAYS_MS = [2000, 5000];
 // A hung request must not leave the end screen on "checking" or hold up the save.
 const SAVE_TIMEOUT_MS = 30000;
@@ -147,7 +147,10 @@ const runSync = async (userId) => {
     userId && userOf(body) === userId && !attemptsBeingSaved.has(attemptIdOf(body)));
   for (const body of mine) {
     try {
-      await sendAttempt(body);
+      // No answer for this content: kept and sent again later, as in the save.
+      if ((await sendAttempt(body)) === undefined) {
+        continue;
+      }
     } catch (error) {
       if (isRetriableSaveError(error)) {
         // Offline or logged out: the rest would fail too, so try again later.
@@ -557,14 +560,13 @@ const Player = () => {
   // no pass mark when the certificate sets no score.
   const readRequiredScore = (result) => {
     const response = result?.response;
-    const certTemplates = response?.certTemplates;
+    // The batch read can carry either spelling.
+    const certTemplates = response?.certTemplates || response?.cert_templates;
     if (!certTemplates || typeof certTemplates !== "object") {
       return 70;
     }
     const templateId = Object.keys(certTemplates)[0];
-    const criteria =
-      certTemplates[templateId]?.criteria?.assessment ||
-      response?.cert_templates?.[templateId]?.criteria?.assessment;
+    const criteria = certTemplates[templateId]?.criteria?.assessment;
     const value = Number(criteria?.score?.[">="]);
     return Number.isFinite(value) && value > 0 ? value : undefined;
   };
@@ -619,21 +621,13 @@ const Player = () => {
     return Array.isArray(entry?.score) ? entry.score : [];
   }, [_userId, courseId, contentId, batchId]);
 
-  // Whether the server has scored the attempt we just saved. Matched by
-  // attemptId when the server returns ids, otherwise by the attempt count
-  // going up since before the save.
-  const hasSavedAttempt = (attempts, attemptId, countBeforeSave) => {
-    if (attempts.some((attempt) => attempt?.attemptId)) {
-      return attempts.some((attempt) => attempt?.attemptId === attemptId);
-    }
-    if (!Number.isInteger(countBeforeSave)) {
-      return undefined; // No ids and no count to compare with: can't tell.
-    }
-    return attempts.length > countBeforeSave;
-  };
+  // Whether the server has scored the attempt just saved, matched by its
+  // attemptId only, so another attempt's score is never taken for this one.
+  const hasSavedAttempt = (attempts, attemptId) =>
+    attempts.some((attempt) => attempt?.attemptId === attemptId);
 
   const resolveAssessmentResult = useCallback(
-    async ({ token, attemptId, countBeforeSave }) => {
+    async ({ token, attemptId }) => {
       const isCurrent = () => attemptTokenRef.current === token;
 
       // Pass mark doesn't change between attempts, so it is read once per batch.
@@ -664,7 +658,7 @@ const Player = () => {
         }
         try {
           const recorded = await readRecordedAttempts();
-          if (hasSavedAttempt(recorded, attemptId, countBeforeSave)) {
+          if (hasSavedAttempt(recorded, attemptId)) {
             attempts = recorded;
             break;
           }
@@ -755,17 +749,6 @@ const Player = () => {
     const keptOnDevice = keepPendingAttempt(requestBody);
     attemptsBeingSaved.add(attemptId);
 
-    // Count before the save, to spot the new attempt if the server's
-    // recorded attempts carry no attemptId.
-    let countBeforeSave = null;
-    if (showResult) {
-      try {
-        countBeforeSave = (await readRecordedAttempts()).length;
-      } catch (error) {
-        console.error("Unable to read recorded assessment scores:", error);
-      }
-    }
-
     let saveStatus;
     try {
       saveStatus = await sendAttemptWithRetries(requestBody);
@@ -801,7 +784,7 @@ const Player = () => {
 
     if (showResult) {
       try {
-        await resolveAssessmentResult({ token, attemptId, countBeforeSave });
+        await resolveAssessmentResult({ token, attemptId });
       } catch (error) {
         // Never leave the overlay on "checking".
         console.error("Unable to show the assessment result:", error);
@@ -815,7 +798,6 @@ const Player = () => {
     courseId,
     assessEvents,
     isAssessmentContent,
-    readRecordedAttempts,
     resolveAssessmentResult,
   ]);
 
