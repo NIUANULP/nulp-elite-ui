@@ -37,16 +37,23 @@ const routeConfig = require("../../configs/routeConfig.json");
 // out by a background job a few seconds after the save.
 const RESULT_POLL_INTERVAL_MS = 3000;
 const RESULT_POLL_TRIES = 10;
+// After this long without a score, "submitted" is shown (the portal's nightly
+// job fixes a missing score), so "checking" never lingers.
+const RESULT_WAIT_MS = 30000;
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // ---- Attempts kept on this device -------------------------------------------
-// A save that fails because the session expired, the internet dropped or the
-// server errored never reaches the portal, so the server can't keep a copy.
-// The browser keeps it instead (before sending) and sends it again on the next
-// visit after login and when the connection comes back. Same attemptId, so a
-// repeat replaces the attempt and never adds a second one.
+// A save that never reaches the portal (internet dropped, session expired) or
+// fails there can't be kept by the server, so the browser keeps it (before
+// sending) and sends it again on the next visit after login and when the
+// connection comes back. Same attemptId, so a repeat replaces the attempt and
+// never adds a second one. Stored as { body, keptAt }.
 const PENDING_ATTEMPTS_KEY = "nulp.pendingAssessmentAttempts";
-const MAX_PENDING_ATTEMPTS = 20; // localStorage is ~5 MB; one attempt is ~20-60 KB
+// Per learner, so on a shared computer one learner's attempts never push out
+// another's. localStorage is ~5 MB; one attempt is ~20-60 KB.
+const MAX_PENDING_PER_USER = 20;
+// An attempt that still can't be sent after this long is dropped.
+const PENDING_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const SAVE_RETRY_DELAYS_MS = [2000, 5000];
 // A hung request must not leave the end screen on "checking" or hold up the save.
 const SAVE_TIMEOUT_MS = 30000;
@@ -56,11 +63,17 @@ const attemptsBeingSaved = new Set();
 let syncInFlight = null;
 
 const attemptIdOf = (body) => body?.request?.assessments?.[0]?.attemptId;
+const userOf = (body) => body?.request?.userId;
 
+// Kept entries, without expired or malformed ones. Each change re-reads the
+// list right before writing it (two tabs saving at the same instant could
+// still overwrite each other; very unlikely).
 const readPendingAttempts = () => {
   try {
     const list = JSON.parse(localStorage.getItem(PENDING_ATTEMPTS_KEY));
-    return Array.isArray(list) ? list : [];
+    return Array.isArray(list)
+      ? list.filter((entry) => entry?.body && Date.now() - entry.keptAt < PENDING_MAX_AGE_MS)
+      : [];
   } catch (error) {
     return [];
   }
@@ -69,7 +82,7 @@ const readPendingAttempts = () => {
 // Returns false when the browser couldn't store it (full, or storage blocked).
 const writePendingAttempts = (list) => {
   try {
-    localStorage.setItem(PENDING_ATTEMPTS_KEY, JSON.stringify(list.slice(-MAX_PENDING_ATTEMPTS)));
+    localStorage.setItem(PENDING_ATTEMPTS_KEY, JSON.stringify(list));
     return true;
   } catch (error) {
     console.error("Unable to keep the assessment attempt on this device:", error);
@@ -77,14 +90,19 @@ const writePendingAttempts = (list) => {
   }
 };
 
-const keepPendingAttempt = (body) =>
-  writePendingAttempts([
-    ...readPendingAttempts().filter((item) => attemptIdOf(item) !== attemptIdOf(body)),
-    body,
+const keepPendingAttempt = (body) => {
+  const others = readPendingAttempts().filter((entry) => attemptIdOf(entry.body) !== attemptIdOf(body));
+  const sameUser = others.filter((entry) => userOf(entry.body) === userOf(body));
+  // Over the per-learner limit: this learner's oldest go first.
+  const pushedOut = sameUser.slice(0, Math.max(0, sameUser.length - MAX_PENDING_PER_USER + 1));
+  return writePendingAttempts([
+    ...others.filter((entry) => !pushedOut.includes(entry)),
+    { body, keptAt: Date.now() },
   ]);
+};
 
 const dropPendingAttempt = (attemptId) =>
-  writePendingAttempts(readPendingAttempts().filter((item) => attemptIdOf(item) !== attemptId));
+  writePendingAttempts(readPendingAttempts().filter((entry) => attemptIdOf(entry.body) !== attemptId));
 
 // Sends one attempt; returns the LMS's answer for it: "SUCCESS" or the reason
 // it refused (it answers 200 either way, e.g. "BATCH NOT STARTED OR BATCH CLOSED").
@@ -125,8 +143,8 @@ const sendAttemptWithRetries = async (body) => {
 };
 
 const runSync = async (userId) => {
-  const mine = readPendingAttempts().filter((body) =>
-    userId && body?.request?.userId === userId && !attemptsBeingSaved.has(attemptIdOf(body)));
+  const mine = readPendingAttempts().map((entry) => entry.body).filter((body) =>
+    userId && userOf(body) === userId && !attemptsBeingSaved.has(attemptIdOf(body)));
   for (const body of mine) {
     try {
       await sendAttempt(body);
@@ -187,8 +205,14 @@ const buildAssessmentMessage = (result, t) => {
   if (result.status === "passed") {
     return t("ASSESSMENT_PASSED_MESSAGE");
   }
+  if (result.status === "not_saved" && result.refused) {
+    return t("ASSESSMENT_REFUSED_MESSAGE");
+  }
+  if (result.status === "not_saved" && result.loginExpired) {
+    return t("ASSESSMENT_SESSION_EXPIRED_MESSAGE");
+  }
   if (result.status === "not_saved") {
-    return t(result.refused ? "ASSESSMENT_REFUSED_MESSAGE" : "ASSESSMENT_NOT_SAVED_MESSAGE");
+    return t("ASSESSMENT_NOT_SAVED_MESSAGE");
   }
   if (result.status === "unconfirmed") {
     return t("ASSESSMENT_UNCONFIRMED_MESSAGE");
@@ -234,10 +258,18 @@ const AssessmentResultOverlay = ({ result, onRedo }) => {
   const showCertificateHint = passed && Number.isFinite(result.criteria);
   // A refusal (e.g. batch closed) would be refused again, so no Redo for it.
   const showRedo =
-    ["failed", "not_saved"].includes(result.status) && !result.attemptsExhausted && !result.refused;
+    ["failed", "not_saved"].includes(result.status) &&
+    !result.attemptsExhausted && !result.refused && !result.loginExpired;
+
+  // Problems are announced right away; results politely.
+  const isProblem = ["not_saved", "login_again", "kept_on_device", "unconfirmed"].includes(result.status);
 
   return (
-    <Box className="assessment-result" role="status" aria-live="polite">
+    <Box
+      className="assessment-result"
+      role={isProblem ? "alert" : "status"}
+      aria-live={isProblem ? "assertive" : "polite"}
+    >
       <Box
         className={`assessment-result__icon assessment-result__icon--${result.status}`}
         aria-hidden="true"
@@ -262,6 +294,7 @@ const AssessmentResultOverlay = ({ result, onRedo }) => {
           variant="outlined"
           className="assessment-result__redo"
           onClick={onRedo}
+          autoFocus
         >
           {t("REDO")}
         </Button>
@@ -621,7 +654,8 @@ const Player = () => {
 
       // Wait for the server to score the attempt that was just saved.
       let attempts = null;
-      for (let tryNumber = 0; tryNumber < RESULT_POLL_TRIES; tryNumber++) {
+      const waitUntil = Date.now() + RESULT_WAIT_MS;
+      for (let tryNumber = 0; tryNumber < RESULT_POLL_TRIES && Date.now() < waitUntil; tryNumber++) {
         if (tryNumber > 0) {
           await wait(RESULT_POLL_INTERVAL_MS);
         }
@@ -642,7 +676,8 @@ const Player = () => {
         return;
       }
 
-      // Saved, but no score yet (scoring lag, or the read failed). The portal
+      // No score yet (scoring lag, the read failed, or the save wasn't
+      // confirmed and is still kept on this device). The portal
       // keeps a copy of the attempt and its nightly job re-sends it if needed.
       const best = attempts ? findBestScore(attempts) : null;
       if (!best) {
@@ -738,8 +773,9 @@ const Player = () => {
       console.error("Error updating content state:", error);
       if (!isRetriableSaveError(error) || !keptOnDevice) {
         // Refused for good, or the browser couldn't keep a copy to send later.
+        // With an expired session, Redo would fail again: ask to log in.
         dropPendingAttempt(attemptId);
-        showStatus("not_saved");
+        showStatus("not_saved", { loginExpired: isLoginError(error) });
       } else {
         showStatus(isLoginError(error) ? "login_again" : "kept_on_device");
       }
@@ -756,14 +792,21 @@ const Player = () => {
       showStatus("not_saved", { refused: true });
       return;
     }
-    // No answer for this content: the device copy stays and is sent again later.
+    // SUCCESS, or no answer for this content (then the device copy stays and
+    // is sent again later).
     console.log("Assessment state updated successfully");
     if (attemptTokenRef.current === token) {
       setHybridCtaVisible(true);
     }
 
     if (showResult) {
-      await resolveAssessmentResult({ token, attemptId, countBeforeSave });
+      try {
+        await resolveAssessmentResult({ token, attemptId, countBeforeSave });
+      } catch (error) {
+        // Never leave the overlay on "checking".
+        console.error("Unable to show the assessment result:", error);
+        showStatus("unconfirmed");
+      }
     }
   }, [
     _userId,
