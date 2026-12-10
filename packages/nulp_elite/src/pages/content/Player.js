@@ -75,6 +75,9 @@ const readPendingAttempts = () => {
       ? list.filter((entry) => entry?.body && Date.now() - entry.keptAt < PENDING_MAX_AGE_MS)
       : [];
   } catch (error) {
+    // Storage blocked or holding broken data: treat it as nothing kept, so
+    // the player still works (the portal keeps its own copy of each attempt).
+    console.warn("Unable to read attempts kept on this device:", error);
     return [];
   }
 };
@@ -127,19 +130,75 @@ const isRetriableSaveError = (error) => {
 
 // Tries a couple more times for short outages. An expired session won't fix
 // itself in seconds, so a login error is not retried here.
-const sendAttemptWithRetries = async (body) => {
-  for (let tryNumber = 0; ; tryNumber++) {
-    try {
-      return await sendAttempt(body);
-    } catch (error) {
-      const retry = tryNumber < SAVE_RETRY_DELAYS_MS.length &&
-        isRetriableSaveError(error) && !isLoginError(error);
-      if (!retry) {
-        throw error;
-      }
-      await wait(SAVE_RETRY_DELAYS_MS[tryNumber]);
+const sendAttemptWithRetries = (body, tryNumber = 0) =>
+  sendAttempt(body).catch(async (error) => {
+    const retry = tryNumber < SAVE_RETRY_DELAYS_MS.length &&
+      isRetriableSaveError(error) && !isLoginError(error);
+    if (!retry) {
+      throw error;
     }
+    await wait(SAVE_RETRY_DELAYS_MS[tryNumber]);
+    return sendAttemptWithRetries(body, tryNumber + 1);
+  });
+
+// What the end screen shows when a save failed. An attempt kept on this device
+// is sent again later; otherwise its device copy is dropped.
+const saveErrorStatus = (error, keptOnDevice, attemptId) => {
+  if (isRetriableSaveError(error) && keptOnDevice) {
+    return [isLoginError(error) ? "login_again" : "kept_on_device"];
   }
+  // Refused for good, or the browser couldn't keep a copy to send later.
+  // With an expired session, Redo would fail again: ask to log in.
+  dropPendingAttempt(attemptId);
+  return ["not_saved", { loginExpired: isLoginError(error) }];
+};
+
+// Asks the server for this content's recorded scores until the attempt just
+// saved shows up. Returns the recorded attempts, or null when it isn't scored
+// in time or the learner has moved on.
+const pollForScoredAttempt = async (readRecorded, attemptId, isCurrent, waitUntil, tryNumber = 0) => {
+  if (tryNumber >= RESULT_POLL_TRIES || Date.now() >= waitUntil) {
+    return null;
+  }
+  if (tryNumber > 0) {
+    await wait(RESULT_POLL_INTERVAL_MS);
+  }
+  if (!isCurrent()) {
+    return null;
+  }
+  const recorded = await readRecorded().catch((error) => {
+    console.error("Unable to read recorded assessment scores:", error);
+    return [];
+  });
+  if (recorded.some((attempt) => attempt?.attemptId === attemptId)) {
+    return recorded;
+  }
+  return pollForScoredAttempt(readRecorded, attemptId, isCurrent, waitUntil, tryNumber + 1);
+};
+
+// End screen state from the best recorded score and the batch's pass mark.
+const toAssessmentResult = (best, passMark, attemptCount, maxAttempts) => {
+  // No score yet (scoring lag, the read failed, or the save wasn't confirmed
+  // and is still kept on this device). The portal keeps a copy of the attempt
+  // and its nightly job re-sends it if needed.
+  if (!best) {
+    return { status: "submitted" };
+  }
+  if (!passMark.known) {
+    return { status: "unconfirmed" };
+  }
+  // No pass mark on the batch: nothing to pass or fail, as on the course page.
+  let status = "completed";
+  if (passMark.value !== undefined) {
+    status = best.percentage < passMark.value ? "failed" : "passed";
+  }
+  return {
+    status,
+    score: best.score,
+    maxScore: best.maxScore,
+    criteria: passMark.value,
+    attemptsExhausted: attemptCount >= maxAttempts,
+  };
 };
 
 const runSync = async (userId) => {
@@ -621,85 +680,45 @@ const Player = () => {
     return Array.isArray(entry?.score) ? entry.score : [];
   }, [_userId, courseId, contentId, batchId]);
 
-  // Whether the server has scored the attempt just saved, matched by its
-  // attemptId only, so another attempt's score is never taken for this one.
-  const hasSavedAttempt = (attempts, attemptId) =>
-    attempts.some((attempt) => attempt?.attemptId === attemptId);
+  // Pass mark doesn't change between attempts, so it is read once per batch.
+  // Returns { known: false } when the batch couldn't be read.
+  const readPassMark = useCallback(async () => {
+    if (criteriaCacheRef.current.batchId === batchId && criteriaCacheRef.current.known) {
+      return criteriaCacheRef.current;
+    }
+    try {
+      const url = `${urlConfig.URLS.LEARNER_PREFIX}${urlConfig.URLS.BATCH.GET_DETAILS}/${batchId}`;
+      const response = await axios.get(url, { timeout: READ_TIMEOUT_MS });
+      criteriaCacheRef.current = {
+        batchId,
+        known: true,
+        value: readRequiredScore(response?.data?.result),
+      };
+      return criteriaCacheRef.current;
+    } catch (error) {
+      console.error("Unable to read batch pass criteria:", error);
+      return { known: false };
+    }
+  }, [batchId]);
 
   const resolveAssessmentResult = useCallback(
     async ({ token, attemptId }) => {
       const isCurrent = () => attemptTokenRef.current === token;
-
-      // Pass mark doesn't change between attempts, so it is read once per batch.
-      let criteriaKnown =
-        criteriaCacheRef.current.batchId === batchId && criteriaCacheRef.current.known;
-      let requiredScore = criteriaKnown ? criteriaCacheRef.current.value : undefined;
-      if (!criteriaKnown) {
-        try {
-          const url = `${urlConfig.URLS.LEARNER_PREFIX}${urlConfig.URLS.BATCH.GET_DETAILS}/${batchId}`;
-          const response = await axios.get(url, { timeout: READ_TIMEOUT_MS });
-          requiredScore = readRequiredScore(response?.data?.result);
-          criteriaKnown = true;
-          criteriaCacheRef.current = { batchId, known: true, value: requiredScore };
-        } catch (error) {
-          console.error("Unable to read batch pass criteria:", error);
-        }
-      }
-
-      // Wait for the server to score the attempt that was just saved.
-      let attempts = null;
-      const waitUntil = Date.now() + RESULT_WAIT_MS;
-      for (let tryNumber = 0; tryNumber < RESULT_POLL_TRIES && Date.now() < waitUntil; tryNumber++) {
-        if (tryNumber > 0) {
-          await wait(RESULT_POLL_INTERVAL_MS);
-        }
-        if (!isCurrent()) {
-          return;
-        }
-        try {
-          const recorded = await readRecordedAttempts();
-          if (hasSavedAttempt(recorded, attemptId)) {
-            attempts = recorded;
-            break;
-          }
-        } catch (error) {
-          console.error("Unable to read recorded assessment scores:", error);
-        }
-      }
+      const passMark = await readPassMark();
+      // Matched by attemptId only, so another attempt's score is never taken for this one.
+      const attempts = await pollForScoredAttempt(
+        readRecordedAttempts, attemptId, isCurrent, Date.now() + RESULT_WAIT_MS
+      );
       if (!isCurrent()) {
         return;
       }
-
-      // No score yet (scoring lag, the read failed, or the save wasn't
-      // confirmed and is still kept on this device). The portal
-      // keeps a copy of the attempt and its nightly job re-sends it if needed.
       const best = attempts ? findBestScore(attempts) : null;
-      if (!best) {
-        setAssessmentResult({ status: "submitted" });
-        return;
-      }
-      if (!criteriaKnown) {
-        setAssessmentResult({ status: "unconfirmed" });
-        return;
-      }
-
       const maxAttempts = courseHierarchy?.children
         ? findMaxAttempts(contentId, courseHierarchy.children)
         : 10;
-      // No pass mark on the batch: nothing to pass or fail, as on the course page.
-      let status = "completed";
-      if (requiredScore !== undefined) {
-        status = best.percentage < requiredScore ? "failed" : "passed";
-      }
-      setAssessmentResult({
-        status,
-        score: best.score,
-        maxScore: best.maxScore,
-        criteria: requiredScore,
-        attemptsExhausted: attempts.length >= maxAttempts,
-      });
+      setAssessmentResult(toAssessmentResult(best, passMark, attempts?.length ?? 0, maxAttempts));
     },
-    [batchId, contentId, courseHierarchy, readRecordedAttempts]
+    [contentId, courseHierarchy, readPassMark, readRecordedAttempts]
   );
 
   const updateContentStateForAssessment = useCallback(async () => {
@@ -754,14 +773,7 @@ const Player = () => {
       saveStatus = await sendAttemptWithRetries(requestBody);
     } catch (error) {
       console.error("Error updating content state:", error);
-      if (!isRetriableSaveError(error) || !keptOnDevice) {
-        // Refused for good, or the browser couldn't keep a copy to send later.
-        // With an expired session, Redo would fail again: ask to log in.
-        dropPendingAttempt(attemptId);
-        showStatus("not_saved", { loginExpired: isLoginError(error) });
-      } else {
-        showStatus(isLoginError(error) ? "login_again" : "kept_on_device");
-      }
+      showStatus(...saveErrorStatus(error, keptOnDevice, attemptId));
       return;
     } finally {
       attemptsBeingSaved.delete(attemptId);
