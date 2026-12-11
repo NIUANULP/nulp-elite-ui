@@ -572,7 +572,7 @@ const Profile = () => {
   };
 
   const handleContinueLearningClick = () => {
-    navigate(routeConfig.ROUTES.CONTINUE_LEARNING_PAGE.CONTINUE_LEARNIN);
+    navigate(routeConfig.ROUTES.CONTINUE_LEARNING_PAGE.CONTINUE_LEARNING);
   };
 
   const handleCertificateButtonClick = () => {
