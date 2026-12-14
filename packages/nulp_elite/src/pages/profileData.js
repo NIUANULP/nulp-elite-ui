@@ -113,9 +113,9 @@ const PopupForm = ({ open, handleClose }) => {
 
         const savedDesignation = userInfo?.designation || "";
         const isCustomDesignation = savedDesignation === "Others" || (savedDesignation && !designationsList.includes(savedDesignation));
+        const customFallback = savedDesignation === "Others" ? "" : savedDesignation;
         const customDesignation = isCustomDesignation
-          ? userInfo?.customDesignation ||
-            (savedDesignation === "Others" ? "" : savedDesignation)
+          ? userInfo?.customDesignation || customFallback
           : "";
         setDesignation(isCustomDesignation ? "Others" : savedDesignation);
         setCustomDesignation(customDesignation);
