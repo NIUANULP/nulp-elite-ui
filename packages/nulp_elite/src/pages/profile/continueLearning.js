@@ -131,7 +131,9 @@ const ContinueLearning = () => {
 
   const handleCardClick = (contentId, courseType) => {
     util.setCourseOrigin();
-    if (courseType === "Course") {
+    // Courses are stored as "Course" or "course"; either one must open the
+    // course page, since the player can't play a whole course.
+    if (courseType?.toLowerCase() === "course") {
       navigate(
         `${routeConfig.ROUTES.JOIN_COURSE_PAGE.JOIN_COURSE}?${contentId}`
       );

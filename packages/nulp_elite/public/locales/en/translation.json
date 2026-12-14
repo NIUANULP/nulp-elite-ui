@@ -447,7 +447,20 @@
   "ASSESSMENT_PASSED_MESSAGE": "Congratulations! You have successfully cleared it.",
   "CERTIFICATE_DOWNLOAD_HINT": "Once your certificate is issued, you can download it from your Profile.",
   "ASSESSMENT_FAILED_TITLE": "You have not passed the assessment",
+  "ASSESSMENT_COMPLETED_TITLE": "You have completed the assessment",
+  "ASSESSMENT_SUBMITTED_TITLE": "Your assessment has been submitted",
+  "ASSESSMENT_SUBMITTED_MESSAGE": "Your score will be updated within 48 hours.",
+  "ASSESSMENT_KEPT_ON_DEVICE_TITLE": "Your attempt is saved on this device",
+  "ASSESSMENT_KEPT_ON_DEVICE_MESSAGE": "We couldn't reach the server. Your attempt will be submitted automatically when your connection is back. Please keep using this browser and don't clear its data.",
+  "ASSESSMENT_LOGIN_AGAIN_TITLE": "Your session has expired",
+  "ASSESSMENT_LOGIN_AGAIN_MESSAGE": "Your attempt is saved on this device. Please log in again in this browser and it will be submitted automatically.",
   "YOU_SCORED": "You scored",
   "REDO_TO_IMPROVE_SCORE": "You can redo the assessment to improve your score.",
-  "REDO": "Redo"
+  "REDO": "Redo",
+  "ASSESSMENT_NOT_SAVED_TITLE": "Your attempt was not saved",
+  "ASSESSMENT_NOT_SAVED_MESSAGE": "Something went wrong while saving your attempt. Please try again, and if this keeps happening, contact the Helpdesk.",
+  "ASSESSMENT_SESSION_EXPIRED_MESSAGE": "Your session has expired and your attempt could not be saved. Please log in again and retake the assessment.",
+  "ASSESSMENT_REFUSED_MESSAGE": "This course batch isn't accepting attempts right now. It may not have started yet or may have ended. Please contact the course administrator or the Helpdesk.",
+  "ASSESSMENT_UNCONFIRMED_TITLE": "We couldn't load your result",
+  "ASSESSMENT_UNCONFIRMED_MESSAGE": "Something went wrong. Please check the course page for your result, and if it isn't there, contact the Helpdesk."
 }
