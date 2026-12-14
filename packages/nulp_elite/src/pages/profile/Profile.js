@@ -232,12 +232,15 @@ const Profile = () => {
 
   useEffect(() => {
     if (userData?.result?.response && userInfo) {
+      const storedDesignation = userInfo[0]?.designation || "";
+      const isCustomDesignation = storedDesignation !== "" && !designations.includes(storedDesignation);
+
       setEditedUserInfo({
         firstName: userData?.result?.response.firstName,
         lastName: userData?.result?.response.lastName,
         bio: userInfo[0]?.bio,
-        designation: userInfo[0]?.designation,
-        otherDesignation: "",
+        designation: isCustomDesignation ? "Others" : storedDesignation,
+        otherDesignation: isCustomDesignation ? storedDesignation : "",
         userType: userInfo[0]?.user_type,
         otherUserType: "",
         organisation: userInfo[0]?.organisation,
@@ -254,8 +257,8 @@ const Profile = () => {
         firstName: userData?.result?.response.firstName,
         lastName: userData?.result?.response.lastName,
         bio: userInfo[0]?.bio,
-        designation: userInfo[0]?.designation,
-        otherDesignation: "",
+        designation: isCustomDesignation ? "Others" : storedDesignation,
+        otherDesignation: isCustomDesignation ? storedDesignation : "",
         userType: userInfo[0]?.user_type,
         otherUserType: "",
         organisation: userInfo[0]?.organisation,
@@ -476,7 +479,7 @@ const Profile = () => {
     console.log("updateUserInfoInCustomDB", editedUserInfo);
     const requestBody = {
       designation:
-        editedUserInfo.designation === "Other"
+        editedUserInfo.designation === "Others"
           ? editedUserInfo.otherDesignation
           : editedUserInfo.designation,
       bio: editedUserInfo.bio,

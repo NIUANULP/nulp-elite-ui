@@ -110,13 +110,17 @@ const PopupForm = ({ open, handleClose }) => {
         console.log("userInfo", userInfo);
 
         setBio(userInfo?.bio || "");
-        setDesignation(userInfo?.designation || "");
+
+        const savedDesignation = userInfo?.designation || "";
+        const isCustomDesignation = savedDesignation === "Others" || (savedDesignation && !designationsList.includes(savedDesignation));
+        const customFallback = savedDesignation === "Others" ? "" : savedDesignation;
+        const customDesignation = isCustomDesignation
+          ? userInfo?.customDesignation || customFallback
+          : "";
+        setDesignation(isCustomDesignation ? "Others" : savedDesignation);
+        setCustomDesignation(customDesignation);
         setUserType(userInfo?.user_type || "");
         setOrganisation(userInfo?.organisation || "");
-
-        if (userInfo?.designation === "other" && userInfo?.customDesignation) {
-          setCustomDesignation(userInfo.customDesignation);
-        }
 
         if (userInfo?.user_type === "other" && userInfo?.customUserType) {
           setCustomUserType(userInfo.customUserType);
@@ -148,8 +152,7 @@ const PopupForm = ({ open, handleClose }) => {
 
 
     setDesignations([
-      ...designationsList.map((type) => ({ value: type, label: type })),
-      { value: "other", label: "Other" },
+      ...designationsList.map((type) => ({ value: type, label: type }))
     ]);
     setUserTypes([
       ...userTypesList.map((type) => ({ value: type, label: type })),
@@ -159,7 +162,13 @@ const PopupForm = ({ open, handleClose }) => {
 
 
   useEffect(() => {
-    const isBasicValid = firstName && lastName && organisation && designation && userType;
+    const isBasicValid =
+      firstName &&
+      lastName &&
+      organisation &&
+      designation &&
+      userType &&
+      (designation !== "Others" || customDesignation.trim());
 
     let isLocationValid = true;
 
@@ -170,7 +179,18 @@ const PopupForm = ({ open, handleClose }) => {
     }
 
     setIsSubmitDisabled(!(isBasicValid && isLocationValid));
-  }, [firstName, lastName, organisation, designation, userType, country, stateId, districtId, otherCountry]);
+  }, [
+    firstName,
+    lastName,
+    organisation,
+    designation,
+    customDesignation,
+    userType,
+    country,
+    stateId,
+    districtId,
+    otherCountry,
+  ]);
 
 
 
@@ -211,7 +231,7 @@ const PopupForm = ({ open, handleClose }) => {
 
   const handleSubmit = async () => {
     const finalDesignation =
-      designation === "other" ? customDesignation : designation;
+      designation === "Others" ? customDesignation.trim() : designation;
     const finalUserType = userType === "other" ? customUserType : userType;
 
     // Construct the request data including location
@@ -323,13 +343,15 @@ const PopupForm = ({ open, handleClose }) => {
               value={designations.find(
                 (option) => option.value === designation
               )}
-              onChange={(selectedOption) =>
-                setDesignation(selectedOption.value)
-              }
+              onChange={(selectedOption) => {
+                const value = selectedOption?.value || "";
+                setDesignation(value);
+                if (value !== "Others") setCustomDesignation("");
+              }}
               placeholder="Select Designation *"
               isClearable
             />
-            {designation === "other" && (
+            {designation === "Others" && (
               <TextField
                 margin="dense"
                 label="Enter Custom Designation"
